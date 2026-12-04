@@ -6,6 +6,60 @@ Deploy prebuilt images to an **existing** ECS/Fargate service without giving the
 
 Read [the migration guide](docs/MIGRATION.md), [the Auth0/AWS explanation](docs/AUTHENTICATION.md), and [the 19-service adoption checklist](docs/SERVICES.md) before testing.
 
+## Deployment flow: before and after
+
+These diagrams compare the legacy ECS path in `1.4.*` (using `v1.4.21` as the source reference) with the default ECS deployment in `2.0.9`. Service-specific migration/CloudFormation adapters add their reviewed steps; Platform UI uses its own S3/CloudFront adapter.
+
+### Before: 1.4.* — broker credentials returned to CircleCI
+
+```mermaid
+sequenceDiagram
+    participant CI as CircleCI deployment job
+    participant Broker as Auth0-backed credential broker
+    participant SSM as AWS Parameter Store
+    participant ECR as AWS ECR
+    participant ECS as AWS ECS
+    CI->>Broker: Client ID + secret, audience, caller-supplied build metadata
+    Note over Broker: Server-side credential issuance and authorization implementation not inspected
+    Broker-->>CI: access_token JWT containing AWS credential claims
+    CI->>CI: Decode JWT payload and extract AWS key, secret and session token
+    CI->>CI: Write AWS CLI configuration and awsenvconf exports
+    CI->>SSM: Request configuration with decryption using AWS credentials
+    SSM-->>CI: Parameter values written to generated configuration files
+    CI->>CI: Build image using the legacy pipeline
+    CI->>ECR: Authenticate and push image using AWS credentials
+    CI->>ECS: Register task definition and create/update service
+```
+
+The broker handled credential delivery, but CircleCI held the returned AWS credentials and made the AWS deployment calls itself. The client code decoded the broker JWT payload without verifying its signature, and the broker request used `curl -k`. The broker's internal AWS exchange and independent authorization checks are not established by this client code. Sources: [credential request, extraction and export](https://github.com/topcoder-platform/tc-deploy-scripts/blob/v1.4.21/awsconfiguration.sh#L19-L39), [parameter retrieval](https://github.com/topcoder-platform/tc-deploy-scripts/blob/v1.4.21/psvar-processor.sh), and [ECS deployment](https://github.com/topcoder-platform/tc-deploy-scripts/blob/v1.4.21/master_deploy.sh#L583-L623).
+
+### After: 2.0.9 — direct CircleCI OIDC with pre-provisioned IAM
+
+```mermaid
+flowchart TD
+    Admin["Separate administrator / private IaC workflow"] --> IAM["Pre-create OIDC provider, role trust, scoped permissions and boundary"]
+    Source["Reviewed source and pipeline configuration"] --> Build["Build job: committed-source image; no deployment context"]
+    Build --> Artifact["Image archive in workflow-specific workspace"]
+    Artifact --> Gate{"Production release?"}
+    Gate -->|Yes| Approval["CircleCI manual approval"]
+    Gate -->|No: dev| Deploy["Deploy job: restricted context, pinned executor and suite"]
+    Approval --> Deploy
+    Issuer["CircleCI issues signed, short-lived OIDC v3 job token"] --> Deploy
+    Deploy -->|"Token + role ARN + restrictive session policy"| STS["AWS STS validates token and role trust conditions"]
+    IAM --> STS
+    STS -->|"Temporary scoped AWS credentials"| Identity["Verify returned account and assumed role"]
+    Identity --> Preflight["Validate existing service, runtime roles and task configuration"]
+    Preflight --> ECR["Push immutable release tag; verify digest and vulnerability scan"]
+    ECR --> ECS["Register task revision; preserve runtime secret references; update existing service"]
+    ECS --> Health["Verify exact running revision, image digests and health; fail on rollback or timeout"]
+    ECS --> Runtime["ECS agent uses separate execution role at task startup"]
+    Runtime --> Secrets["Retrieve only the task's permitted runtime secrets"]
+```
+
+AWS trust restricts the accepted CircleCI identity by issuer/audience, project, checkout repository/ref and configuration repository/ref. The script and role ARN are not credentials. The STS session policy restricts the session; it does not install IAM policies or create roles. `tcdeploy.py` has no `policies` command in `v2.0.9`. Deployment roles and boundaries explicitly deny Parameter Store, Secrets Manager, KMS decryption and role chaining; runtime retrieval uses the separate ECS execution role.
+
+Production approval is enforced by the protected CircleCI workflow and context controls, not inferred by AWS from a token. Signed tokens and temporary AWS credentials still require protection: a stolen valid token or compromised authorized job can exercise the access it is allowed. See [authentication and trust boundaries](docs/AUTHENTICATION.md) for details.
+
 ## Requirements
 
 - A reviewed, digest-pinned Linux executor containing Python >=3.10 with the `tarfile` extraction-filter security backport, AWS CLI v2, Docker/Buildx, Git and system CA certificates. No package installation in the credential-bearing job. This deployer has no external Python dependencies.
@@ -43,6 +97,10 @@ In a separately authorized deploy job, load the workflow-specific image archive,
 The deployer verifies account/role, live service configuration, source label, ECR immutability, local/remote configuration digest, a scan completed within 24 hours with no MEDIUM/HIGH/CRITICAL/UNDEFINED findings, and the exact healthy running revision/digests. By default only selected images change; roles, secret references, sidecars, resources, volumes and existing health checks remain intact. Non-root runtime images are required and `RESET_DB` cannot be enabled. The source label is a consistency check, not cryptographic build provenance; protect the pipeline and artifact writers.
 
 Payload's reviewed dev adapter may explicitly construct `Publisher(..., scan_policy='payload-dev-high-critical')`. This policy reports the validated severity counts and allows MEDIUM findings while still blocking HIGH, CRITICAL and UNDEFINED findings. It is accepted only for `topcoder-platform/payload-cms`, environment `dev`, branch `develop`, and the exact Payload service, task family and image mapping. Other repositories and production cannot select it. The default remains strict, and there is no CLI flag or environment-variable override. Scan completion, freshness, response validation and artifact verification still apply; IAM permissions do not change.
+
+Starting with v2.0.10, each image gets up to 30 minutes for scan polling, beginning after its push and remote digest verification. Earlier images and upload time do not consume this budget. The deployer reports the repository, digest, scan status and elapsed scan time on the first response, status changes and every 60 seconds while polling. Timeout errors include the last observed status; `SCAN_NOT_FOUND` and `ACTIVE_AWAITING_COMPLETION` distinguish unavailable results from missing completion evidence. Logs exclude raw AWS responses, findings and status descriptions. Scan completion, freshness and severity gates remain required.
+
+Custom adapters should call `publisher.publish(name, local, tag)` to use the per-image budget. The optional fourth `deadline` argument remains compatible as an earlier absolute monotonic deadline; remove old shared `time.monotonic() + 900` deadlines when adopting this release. An explicit deadline cannot extend the 30-minute scan budget. Individual AWS requests may take up to their existing 120-second command timeout. STS sessions still last one hour: multiple slow scans plus rollout can exhaust that session and fail closed; this release does not extend credentials or guarantee scan completion. Repositories must still match the registry's scan-on-push or continuous-scanning configuration.
 
 For an existing service whose task definition has no health check, add a reviewed container-to-check JSON file in the application repository and pass `--bootstrap-health-checks deploy/dev-healthcheck.json`. The deployer adds the missing check in the same task revision as the new, scanned image. It never starts the old image with the new check, and never replaces a different existing check. Matching existing checks are accepted on later releases. Checks must use an explicit `CMD` argument list; all normal identity, configuration, scan, concurrency, readback, and healthy-running-digest gates still apply. This adds no IAM permissions. ECS circuit-breaker rollback retains the previous task revision; a rollback still fails the release.
 

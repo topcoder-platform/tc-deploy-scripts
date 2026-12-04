@@ -737,6 +737,99 @@ class PublisherTests(unittest.TestCase):
                        for _ in range(repeats)]
         return results, observations
 
+    def test_queued_prod_scan_uses_synchronous_result_once_and_rechecks_ecr(self):
+        self.m.update(environment='prod', branch='master')
+        pending = {'imageScanStatus': {'status': 'PENDING'}, 'registryId': self.m['accountId'],
+                   'repositoryName': self.image_name, 'imageId': {'imageDigest': DIGEST}}
+        with patch.object(self.publisher, 'synchronous_counts', return_value={'LOW': 1}) as sync:
+            results, polls = self.timed_publish(lambda elapsed: pending)
+        sync.assert_called_once()
+        self.assertEqual(polls[-2:], [90, 90])
+        self.assertTrue(results[0].endswith('@' + DIGEST))
+
+    def test_synchronous_error_continues_polling_and_completed_ecr_result_wins(self):
+        self.m.update(environment='prod', branch='master')
+        pending = {'imageScanStatus': {'status': 'PENDING'}}
+        self.scan['imageScanFindings']['findingSeverityCounts'] = {'HIGH': 1}
+        with patch.object(self.publisher, 'synchronous_counts', side_effect=d.DeployError('unavailable')) as sync:
+            with self.assertRaisesRegex(d.DeployError, 'exceeds the release threshold'):
+                self.timed_publish(lambda elapsed: self.scan if elapsed >= 100 else pending)
+        sync.assert_called_once()
+
+    def test_synchronous_result_cannot_override_concurrent_registry_failure(self):
+        self.m.update(environment='prod', branch='master')
+        with patch.object(self.publisher, 'synchronous_counts', return_value={}) as sync:
+            def scan(elapsed):
+                return {'imageScanStatus': {'status': 'FAILED' if sync.called else 'PENDING'}}
+            with self.assertRaisesRegex(d.DeployError, 'failed or is unsupported'):
+                self.timed_publish(scan)
+
+    def test_blocking_synchronous_counts_stop_release(self):
+        self.m.update(environment='prod', branch='master')
+        for level in ('MEDIUM', 'HIGH', 'CRITICAL', 'UNDEFINED'):
+            with self.subTest(level=level), patch.object(self.publisher, 'synchronous_counts', return_value={level: 1}):
+                with self.assertRaisesRegex(d.DeployError, 'exceeds the release threshold'):
+                    self.timed_publish(lambda elapsed: {'imageScanStatus': {'status': 'PENDING'}})
+
+    def test_synchronous_reports_require_assessed_components_and_consistent_counts(self):
+        counts = dict(critical=0, high=0, medium=0, low=0, other=0)
+        clean = {'vulnerability_count': counts, 'messages': [{'info_message': 'Component scanned: no known vulnerabilities.', 'purl': 'pkg:npm/example@1'}]}
+        self.assertEqual(d.inspector_counts(clean)['HIGH'], 0)
+        for malformed in ({}, {'vulnerability_count': counts}, {**clean, 'vulnerability_count': {}},
+                {**clean, 'vulnerability_count': {**counts, 'high': 1}},
+                {**clean, 'messages': [{'error_message': 'partial scan'}]},
+                {**clean, 'messages': [{'info_message': 'Component skipped: no supported rules found.'}]},
+                {**clean, 'vulnerabilities': [{'severity': 'critical'}]}):
+            with self.subTest(malformed=malformed), self.assertRaises(d.DeployError):
+                d.inspector_counts(malformed)
+
+    def test_private_component_notice_allows_a_completed_assessment(self):
+        clean = dict(critical=0, high=0, medium=0, low=0, other=0)
+        messages = [{'info_message': reason, 'purl': 'pkg:npm/example@1'} for reason in
+                    ('Component scanned: no known vulnerabilities.', 'Component skipped: marked as private.')]
+        self.assertEqual(d.inspector_counts({'vulnerability_count': clean, 'messages': messages})['HIGH'], 0)
+
+    def test_duplicate_component_notice_can_include_maven_version(self):
+        scanned = {'info_message': 'Component scanned: no known vulnerabilities.', 'purl': 'pkg:maven/example@1'}
+        duplicate = {'info_message': 'Component skipped: duplicate.', 'name': 'maven-model', 'version': '3.9.16'}
+        report = {'vulnerability_count': dict(critical=0, high=0, medium=0, low=0, other=0),
+                  'messages': [scanned, duplicate]}
+        self.assertEqual(d.inspector_counts(report)['HIGH'], 0)
+        for extra in ({'error_message': 'incomplete assessment'}, {'version': {'error': 'incomplete'}}):
+            with self.subTest(extra=extra), self.assertRaises(d.DeployError):
+                d.inspector_counts({**report, 'messages': [scanned, {**duplicate, **extra}]})
+
+    def test_info_details_disambiguate_other_only_with_complete_evidence(self):
+        counts = dict(critical=0, high=0, medium=0, low=0, other=1)
+        info = {'id': 'IN-DOCKER-008-001', 'severity': 'info'}
+        report = {'vulnerability_count': counts, 'vulnerabilities': [info],
+                  'messages': [{'info_message': 'Component scanned: no known vulnerabilities.'}]}
+        result = d.inspector_counts(report)
+        self.assertEqual((result['INFORMATIONAL'], result['UNDEFINED']), (1, 0))
+        for findings in ([], [{}], [{'severity': 'none'}], [{'severity': []}],
+                         [info, {'severity': 'none'}], [info, {'severity': 'medium'}]):
+            with self.subTest(findings=findings), self.assertRaises(d.InspectorThresholdExceeded):
+                d.inspector_counts({**report, 'vulnerabilities': findings})
+        with self.assertRaises(d.InspectorThresholdExceeded):
+            d.inspector_counts({**report, 'vulnerability_count': {**counts, 'other': 2}})
+        for override in ({'messages': []}, {'vulnerability_count': {**counts, 'other': 0}},
+                         {'messages': [{'error_message': 'partial scan'}]}):
+            with self.subTest(override=override), self.assertRaises(d.DeployError):
+                d.inspector_counts({**report, **override})
+
+    def test_explicit_blockers_never_fall_back_to_registry_polling(self):
+        self.m.update(environment='prod', branch='master')
+        pending = {'imageScanStatus': {'status': 'PENDING'}}
+        counts = dict(critical=0, high=0, medium=0, low=0, other=0)
+        for summary, findings in (({**counts, 'other': 1}, [{'severity': 'none'}]),
+                                  ({**counts, 'high': 1}, []), (counts, [{'severity': 'high'}])):
+            def assess(*args, **kwargs):
+                return d.inspector_counts({'vulnerability_count': summary, 'vulnerabilities': findings,
+                                           'messages': [{'info_message': 'unrecognized notice'}]})
+            with self.subTest(summary=summary), patch.object(self.publisher, 'synchronous_counts', side_effect=assess):
+                with self.assertRaises(d.InspectorThresholdExceeded):
+                    self.timed_publish(lambda elapsed: self.scan if elapsed > 90 else pending)
+
     def test_scan_gets_thirty_minutes_after_upload_and_verification(self):
         def scan(elapsed):
             return self.scan if elapsed >= 1790 else {'imageScanStatus': {'status': 'IN_PROGRESS'}}
@@ -912,6 +1005,19 @@ class PublisherTests(unittest.TestCase):
             'imageId': {'imageDigest': DIGEST}, 'imageScanStatus': {'status': status},
             'imageScanFindings': {'imageScanCompletedAt': datetime.now(timezone.utc).isoformat(),
                                   'findings': []}}
+
+    def test_scoped_completed_empty_result_waits_for_confirmed_scan(self):
+        self.m.update(environment='prod', branch='master')
+        self.empty_scan()
+        with patch.object(d, 'openssl_exception_applies', return_value=True):
+            with patch.object(self.publisher, 'synchronous_counts', return_value={'LOW': 1}) as sync:
+                results, observations = self.timed_publish(lambda elapsed: self.scan)
+                self.assertTrue(results[0].endswith('@' + DIGEST))
+                self.assertGreaterEqual(observations[-1], 90)
+                self.assertTrue(sync.call_args.kwargs['confirm_completed'])
+            with patch.object(self.publisher, 'synchronous_counts', return_value={'HIGH': 1}):
+                with self.assertRaisesRegex(d.DeployError, 'exceeds the release threshold'):
+                    self.timed_publish(lambda elapsed: self.scan)
 
     def test_completed_empty_scan_without_counts(self):
         for status in ('ACTIVE', 'COMPLETE'):

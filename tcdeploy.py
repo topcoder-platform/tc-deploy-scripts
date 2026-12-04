@@ -6,9 +6,11 @@ ambient AWS identity, parameter discovery, infrastructure creation or build.
 """
 import argparse
 import base64
+from collections import Counter
 from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,10 +20,18 @@ import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
+from zipfile import ZipFile, BadZipFile
 
 
 class DeployError(Exception):
     pass
+
+
+class InspectorThresholdExceeded(DeployError):
+    """Explicit blocking evidence must never fall back to another scan."""
+
+
+PRODUCTION_BLOCKED = ('CRITICAL', 'HIGH', 'MEDIUM', 'UNDEFINED')
 
 
 def require(condition, message):
@@ -107,9 +117,11 @@ ADAPTER_ACTIONS = frozenset({
 })
 
 
-def session_policy(additional_actions=()):
+def session_policy(additional_actions=(), *, production=False):
     require(set(additional_actions) <= ADAPTER_ACTIONS, 'Unsupported custom deployment capability')
     result = deepcopy(SESSION_POLICY)
+    if production:
+        result['Statement'][1]['Action'].append('inspector-scan:ScanSbom')
     result['Statement'][1]['Action'] += sorted(set(additional_actions) - set(result['Statement'][1]['Action']))
     require(len(compact(result)) <= 2048, 'Session policy exceeds the STS limit')
     return result
@@ -168,6 +180,7 @@ class AWS:
             'cloudformation': {'describe-stacks', 'update-stack', 'describe-stack-events', 'describe-stack-resources'},
             'elbv2': {'describe-target-health'},
             'inspector2': {'list-coverage', 'list-findings'},
+            'inspector-scan': {'scan-sbom'},
         }
         require(api_service in ('sts', 'ecs', 'ecr') or operation in adapter_reads.get(api_service, set()),
                 'This deployer cannot call secret or unreviewed infrastructure APIs')
@@ -188,7 +201,7 @@ def authenticate(m, token, additional_actions=()):
     aws = AWS(m['region'])
     response = aws.call('sts', 'assume-role-with-web-identity', RoleArn=m['deployRoleArn'],
         RoleSessionName='tc-deploy-' + str(int(time.time())), WebIdentityToken=token,
-        DurationSeconds=3600, Policy=compact(session_policy(additional_actions)))
+        DurationSeconds=3600, Policy=compact(session_policy(additional_actions, production=m['environment'] == 'prod')))
     credentials = response.get('Credentials', {})
     for key in ('AccessKeyId', 'SecretAccessKey', 'SessionToken', 'Expiration'):
         require(isinstance(credentials.get(key), str) and credentials[key], 'STS returned incomplete temporary credentials')
@@ -387,11 +400,145 @@ def scan_counts(scan, m, repository, digest):
                 'Missing image scan severity counts without complete empty findings')
         return {}
     counts = findings['findingSeverityCounts']
-    severities = {'INFORMATIONAL', 'LOW', 'MEDIUM', 'HIGH', 'CRITICAL', 'UNDEFINED'}
+    severities = {'INFORMATIONAL', 'LOW', 'MEDIUM', 'HIGH', 'CRITICAL', 'UNDEFINED', 'UNTRIAGED'}
     require(isinstance(counts, dict) and set(counts) <= severities
             and all(type(count) is int and count >= 0 for count in counts.values()),
             'Invalid image scan severity counts')
+    if 'UNTRIAGED' in counts:
+        counts = dict(counts)
+        counts['UNDEFINED'] = counts.get('UNDEFINED', 0) + counts.pop('UNTRIAGED')
     return counts
+
+
+# AWS publishes versioned SBOM Generator archives. Verify the entire archive
+# before reading its binary. The generator never receives AWS/Docker credentials.
+SBOMGEN_VERSION = '1.17.7'
+SBOMGEN_URL = f'https://amazon-inspector-sbomgen.s3.amazonaws.com/{SBOMGEN_VERSION}/linux/amd64/inspector-sbomgen.zip'
+SBOMGEN_SHA256 = '3a50a5f6f0d825aa1aef5e568a2273a0e01285c5bbfda16e3155023a8ca9d816'
+
+
+# Temporary production risk acceptance for Node's bundled OpenSSL 3.5.9.
+OPENSSL_EXCEPTION_END = datetime(2026, 12, 2, tzinfo=timezone.utc)
+OPENSSL_REPOSITORIES = {
+    'bus-api-v6': 'bus-api-v6',
+    'terms-receiver-v6': 'terms-receiver-v6',
+    'project-billing-account-update-processor': 'project-billing-account-update-processor',
+    'gamification-api': 'tc-gamification',
+}
+OPENSSL_FINDINGS = {
+    'CVE-2026-95691': {'HIGH'}, 'CVE-2026-95692': {'HIGH'}, 'CVE-2026-88823': {'HIGH'},
+    'CVE-2026-107496': {'HIGH'}, 'CVE-2026-88822': {'MEDIUM'},
+    'CVE-2026-107493': {'UNDEFINED', 'HIGH'}, 'CVE-2026-124709': {'UNDEFINED', 'HIGH'},
+    'CVE-2026-35190': {'UNDEFINED', 'MEDIUM'},
+}
+OPENSSL_HEADERS = {
+    f'/usr/local/include/node/openssl/archs/linux-x86_64/{arch}/include/openssl/opensslv.h'
+    for arch in ('asm', 'asm_avx2', 'no-asm')
+}
+
+
+def openssl_exception_applies(m, repository):
+    project = m.get('repository', '').removeprefix('github.com/topcoder-platform/')
+    return (m.get('repository') == 'github.com/topcoder-platform/' + project
+            and OPENSSL_REPOSITORIES.get(project) == repository
+            and repository and repository in m.get('images', {}).values()
+            and m.get('accountId') == '409275337247' and m.get('region') == 'us-east-1'
+            and m.get('environment') == 'prod' and m.get('branch') == 'master'
+            and datetime.now(timezone.utc) < OPENSSL_EXCEPTION_END)
+
+
+def matches_openssl_exception(cve, severity, packages, *, ecr):
+    if not isinstance(cve, str) or cve not in OPENSSL_FINDINGS or severity not in OPENSSL_FINDINGS[cve]:
+        return False
+    if not isinstance(packages, list) or not packages:
+        return False
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            return False
+        if ecr:
+            if (pkg.get('packageManager'), pkg.get('name'), pkg.get('version'),
+                pkg.get('fixedInVersion')) != ('GENERIC', 'openssl/openssl', '3.5.9', '3.5.10'):
+                return False
+            path = pkg.get('filePath')
+        else:
+            if (pkg.get('installed_version'), pkg.get('fixed_version')) != (
+                    'pkg:generic/openssl/openssl@3.5.9', '3.5.10'):
+                return False
+            path = pkg.get('path')
+        if not isinstance(path, str) or path not in OPENSSL_HEADERS:
+            return False
+    return True
+
+
+def record_openssl_exception(image, accepted):
+    print(f'Temporary OpenSSL 3.5.9 exception: image={image} expires={OPENSSL_EXCEPTION_END.isoformat()} '
+          + 'findings=' + compact(sorted(accepted)), flush=True)
+
+
+def inspector_counts(report, *, manifest=None, repository=None, digest=None):
+    require(isinstance(report, dict), 'Missing Inspector report')
+    counts = report.get('vulnerability_count')
+    levels = {'critical', 'high', 'medium', 'low', 'other'}
+    valid_summary = (isinstance(counts, dict) and set(counts) == levels and
+                     all(type(n) is int and n >= 0 for n in counts.values()))
+    findings = report.get('vulnerabilities', [])
+    observed = Counter()
+    if isinstance(findings, list):
+        for finding in findings:
+            severity = finding.get('severity') if isinstance(finding, dict) else None
+            if severity in ('info', 'informational'):
+                observed['INFORMATIONAL'] += 1
+            elif severity in ('critical', 'high', 'medium', 'low'):
+                observed[severity.upper()] += 1
+            else:
+                observed['UNDEFINED'] += 1
+
+    # Inspector aggregates informational and unclassified findings as "other".
+    # Every allowed informational finding must have an explicit detail record.
+    normalized = observed.copy()
+    if isinstance(counts, dict):
+        for level in ('critical', 'high', 'medium', 'low'):
+            n = counts.get(level)
+            if type(n) is int:
+                normalized[level.upper()] = max(observed[level.upper()], n)
+        other = counts.get('other')
+        if type(other) is int:
+            normalized['UNDEFINED'] = max(observed['UNDEFINED'], other - observed['INFORMATIONAL'])
+    expected = {k: observed[k.upper()] for k in levels - {'other'}}
+    expected['other'] = observed['INFORMATIONAL'] + observed['UNDEFINED']
+    consistent = valid_summary and isinstance(findings, list) and counts == expected
+    accepted = {}
+    if (consistent and manifest and isinstance(digest, str) and DIGEST.fullmatch(digest)
+            and openssl_exception_applies(manifest, repository)):
+        for finding in findings:
+            if not isinstance(finding, dict) or finding.get('severity') not in ('high', 'medium', 'none'):
+                continue
+            level = 'UNDEFINED' if finding['severity'] == 'none' else finding['severity'].upper()
+            cve = finding.get('id')
+            if matches_openssl_exception(cve, level, finding.get('affects'), ecr=False):
+                if cve in accepted:
+                    raise InspectorThresholdExceeded('Duplicate finding in OpenSSL exception evidence')
+                accepted[cve] = level
+        normalized.subtract(accepted.values())
+    if any(normalized[k] for k in PRODUCTION_BLOCKED):
+        print('Inspector synchronous scan counts: ' + compact(dict(normalized)), flush=True)
+        raise InspectorThresholdExceeded('Image scan exceeds the release threshold')
+    require(valid_summary, 'Invalid Inspector counts')
+    require(consistent, 'Inspector counts disagree with findings')
+    messages = report.get('messages', [])
+    known = {'Component scanned: no known vulnerabilities.', 'Component skipped: duplicate.',
+             'Component skipped: no supported rules found.', 'Component skipped: no version in purl provided.',
+             'Component skipped: marked as private.'}
+    require(isinstance(messages, list) and all(isinstance(m, dict) and
+            m.get('info_message') in known and set(m) <= {'info_message', 'purl', 'name', 'version'}
+            and all(isinstance(value, str) for value in m.values())
+            for m in messages), 'Incomplete Inspector scan')
+    require(observed['LOW'] or any(m['info_message'].startswith('Component scanned:') for m in messages),
+            'Inspector assessed no components')
+    if accepted:
+        record_openssl_exception(repository + '@' + digest, accepted)
+    return dict(normalized)
+
 
 
 class Publisher:
@@ -424,6 +571,116 @@ class Publisher:
         validate_environment(entries)
         require(non_root(info.get('Config', {}).get('User')), 'Application images must run as a non-root user')
         return info
+
+    @staticmethod
+    def check_production_counts(counts):
+        require(not any(counts.get(level, 0) for level in PRODUCTION_BLOCKED),
+                'Image scan exceeds the release threshold')
+
+    def registry_counts(self, scan, repository, digest):
+        if not openssl_exception_applies(self.m, repository):
+            return scan_counts(scan, self.m, repository, digest)
+        counts = scan_counts(scan, self.m, repository, digest)
+        if (not any(counts.get(k, 0) for k in PRODUCTION_BLOCKED)
+                and not scan['imageScanFindings'].get('enhancedFindings') and not scan.get('nextToken')):
+            return counts
+
+        # Enhanced ECR counts are image-wide. Reconcile every page and every
+        # severity before subtracting any of the specifically accepted findings.
+        observed, accepted, seen, tokens = Counter(), {}, set(), set()
+        resource = arn(self.m, 'ecr', f'repository/{repository}/{digest}')
+        page = scan
+        while True:
+            details = page['imageScanFindings']
+            rows = details.get('enhancedFindings')
+            # ECR may emit a final empty basic-findings page after enhanced pages.
+            if rows is None and tokens and details.get('findings') == [] and not page.get('nextToken'):
+                rows = []
+            require(page.get('registryId') == self.m['accountId'] and page.get('repositoryName') == repository
+                    and page.get('imageId', {}).get('imageDigest') == digest
+                    and page.get('imageScanStatus', {}).get('status') == scan['imageScanStatus']['status']
+                    and not details.get('findings') and isinstance(rows, list),
+                    'OpenSSL exception requires complete enhanced findings for the requested image')
+            if 'findingSeverityCounts' in details:
+                require(scan_counts(page, self.m, repository, digest) == counts, 'ECR counts changed during pagination')
+            for finding in rows:
+                fid = finding.get('findingArn')
+                resources = finding.get('resources', [])
+                require(isinstance(fid, str) and fid and fid not in seen and finding.get('status') == 'ACTIVE'
+                        and len(resources) == 1 and resources[0].get('id') == resource
+                        and resources[0].get('type') == 'AWS_ECR_CONTAINER_IMAGE',
+                        'ECR finding identity mismatch')
+                seen.add(fid)
+                severity = finding.get('severity')
+                level = 'UNDEFINED' if severity == 'UNTRIAGED' else severity
+                require(level in counts, 'ECR finding severity differs from summary')
+                observed[level] += 1
+                vulnerability = finding.get('packageVulnerabilityDetails', {})
+                cve = vulnerability.get('vulnerabilityId')
+                if (finding.get('type') == 'PACKAGE_VULNERABILITY'
+                        and matches_openssl_exception(cve, level, vulnerability.get('vulnerablePackages'), ecr=True)):
+                    require(cve not in accepted, 'Duplicate finding in OpenSSL exception evidence')
+                    accepted[cve] = level
+            token = page.get('nextToken')
+            if not token:
+                break
+            require(isinstance(token, str) and token not in tokens, 'Repeated ECR pagination token')
+            tokens.add(token)
+            page = self.aws.call('ecr', 'describe-image-scan-findings', repositoryName=repository,
+                                 imageId={'imageDigest': digest}, nextToken=token)
+        require(observed == Counter(counts), 'ECR counts disagree with findings')
+        if accepted:
+            require(openssl_exception_applies(self.m, repository), 'OpenSSL exception expired')
+            observed.subtract(accepted.values())
+            record_openssl_exception(repository + '@' + digest, accepted)
+        return dict(observed)
+
+    def synchronous_counts(self, image, info, repository, digest, *, confirm_completed=False):
+        # Require Inspector coverage of the exact image before a synchronous assessment.
+        resource = arn(self.m, 'ecr', f'repository/{repository}/{digest}')
+        coverage = self.aws.call('inspector2', 'list-coverage', filterCriteria={
+            'ecrRepositoryName': [{'comparison': 'EQUALS', 'value': repository}],
+            'resourceId': [{'comparison': 'EQUALS', 'value': resource}]})
+        rows = coverage.get('coveredResources', [])
+        accepted_status = {'PENDING_INITIAL_SCAN'}
+        if confirm_completed and openssl_exception_applies(self.m, repository):
+            accepted_status.add('SUCCESSFUL')
+        require(not coverage.get('nextToken') and len(rows) == 1
+                and rows[0].get('resourceId') == resource
+                and rows[0].get('accountId') == self.m['accountId']
+                and rows[0].get('resourceType') == 'AWS_ECR_CONTAINER_IMAGE'
+                and rows[0].get('scanType') == 'PACKAGE'
+                and rows[0].get('scanStatus', {}).get('reason') in accepted_status,
+                'Inspector did not confirm image scan coverage')
+        with tempfile.TemporaryDirectory(prefix='tc-inspector-') as tmp:
+            work = Path(tmp)
+            env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': tmp, 'LANG': 'C.UTF-8'}
+            archive, binary = work / 'generator.zip', work / 'inspector-sbomgen'
+            execute(['curl', '--fail', '--silent', '--proto', '=https', '--max-time', '60',
+                     '--max-filesize', '33554432', '--output', str(archive), SBOMGEN_URL], env)
+            require(hashlib.sha256(archive.read_bytes()).hexdigest() == SBOMGEN_SHA256,
+                    'Inspector SBOM generator checksum mismatch')
+            with ZipFile(archive) as bundle:
+                binary.write_bytes(bundle.read(f'inspector-sbomgen-{SBOMGEN_VERSION}/linux/amd64/inspector-sbomgen'))
+            binary.chmod(0o700)
+            tar, output = work / 'image.tar', work / 'sbom.json'
+            self.docker('image', 'save', '--output', str(tar), image, timeout=180)
+            execute([str(binary), 'container', '--image', str(tar), '--skip-cloud-metadata',
+                     '--max-read-file-size', '0', '-o', str(output)], env, timeout=300)
+            sbom = json.loads(output.read_text(), object_pairs_hook=unique_object)
+        require(sbom.get('bomFormat') == 'CycloneDX' and sbom.get('components'),
+                'Inspector image inventory is empty or invalid')
+        component = sbom.get('metadata', {}).get('component', {})
+        props = component.get('properties', [])
+        prefix = 'amazon:inspector:sbom_generator:'
+        layers = info.get('RootFS', {}).get('Layers')
+        require(component.get('type') == 'container'
+                and [p['value'] for p in props if p['name'] == prefix + 'image_id'] == [info['configDigest']]
+                and layers and [p['value'] for p in props if p['name'] == prefix + 'layer_diff_id'] == layers
+                and not any('skipped_layer' in p['name'] for p in props),
+                'Inspector inventory differs from the verified image configuration or layers')
+        response = self.aws.call('inspector-scan', 'scan-sbom', sbom=sbom, outputFormat='INSPECTOR')
+        return inspector_counts(response.get('sbom'), manifest=self.m, repository=repository, digest=digest)
 
     def publish(self, name, local, tag, deadline=None):
         info = self.inspect(local)
@@ -478,6 +735,9 @@ class Publisher:
                       f'status={status} elapsed={int(now - started)}s', flush=True)
                 last_reported, next_report = status, now + 60
 
+        checked_with_exception = False
+        attempted_sync = set()
+        sync_counts = None
         while time.monotonic() < deadline:
             try:
                 scan = self.aws.call('ecr', 'describe-image-scan-findings', repositoryName=repository, imageId={'imageDigest': digest})
@@ -496,6 +756,7 @@ class Publisher:
             if status in ('COMPLETE', 'ACTIVE') and not findings.get('imageScanCompletedAt'):
                 safe_status += '_AWAITING_COMPLETION'
             report(safe_status)
+            confirm_completed = False
             if status in ('COMPLETE', 'ACTIVE') and findings.get('imageScanCompletedAt'):
                 timestamp = findings['imageScanCompletedAt']
                 if isinstance(timestamp, (int, float)):
@@ -503,15 +764,48 @@ class Publisher:
                 else:
                     completed = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
                 require(0 <= (datetime.now(timezone.utc) - completed).total_seconds() < 86400, 'Image scan must have completed within the last 24 hours')
-                counts = scan_counts(scan, self.m, repository, digest)
+                counts = self.registry_counts(scan, repository, digest)
                 blocked = ('CRITICAL', 'HIGH', 'MEDIUM', 'UNDEFINED')
                 if self.scan_policy == 'payload-dev-high-critical':
                     blocked = ('CRITICAL', 'HIGH', 'UNDEFINED')
                     # Report validated counts, never raw findings or AWS responses.
                     print('Payload dev image scan counts: ' + compact(counts), flush=True)
                 require(not any(counts.get(level, 0) for level in blocked), 'Image scan exceeds the release threshold')
-                return uri + '@' + digest
-            require(status in ('IN_PROGRESS', 'PENDING', 'ACTIVE'), 'Image scan failed or is unsupported')
+                # A new image can become ACTIVE before Inspector publishes its findings.
+                # Confirm a clean native result for these four services during the waiver.
+                confirm_completed = openssl_exception_applies(self.m, repository) and not any(
+                    findings.get('findingSeverityCounts', {}).get(level) for level in (*PRODUCTION_BLOCKED, 'UNTRIAGED'))
+                if not confirm_completed:
+                    return uri + '@' + digest
+                report('AWAITING_FINDING_CONFIRMATION')
+            require(confirm_completed or status in ('IN_PROGRESS', 'PENDING', 'ACTIVE'), 'Image scan failed or is unsupported')
+            if (status == 'PENDING' or confirm_completed) and self.m['environment'] == 'prod':
+                # Re-read ECR after the synchronous call. A completed ECR result
+                # or terminal failure takes priority over the alternate evidence.
+                if sync_counts is not None:
+                    require(not checked_with_exception or openssl_exception_applies(self.m, repository),
+                            'OpenSSL exception expired')
+                    require(scan.get('registryId') == self.m['accountId'] and scan.get('repositoryName') == repository
+                            and scan.get('imageId', {}).get('imageDigest') == digest,
+                            'Pending ECR scan does not identify the verified image')
+                    if 'findingSeverityCounts' in findings:
+                        self.check_production_counts(self.registry_counts(scan, repository, digest))
+                    print(f'Inspector synchronous scan passed: repository={repository} digest={digest}', flush=True)
+                    return uri + '@' + digest
+                if status not in attempted_sync and time.monotonic() - started >= 90:
+                    attempted_sync.add(status)
+                    checked_with_exception = openssl_exception_applies(self.m, repository)
+                    try:
+                        sync_counts = self.synchronous_counts(image, info, repository, digest, confirm_completed=confirm_completed)
+                    except InspectorThresholdExceeded:
+                        raise
+                    except (DeployError, OSError, BadZipFile, ValueError, KeyError, TypeError) as exc:
+                        message = str(exc) if isinstance(exc, DeployError) else type(exc).__name__
+                        print(f'Inspector synchronous scan unavailable ({message}); continuing ECR polling', flush=True)
+                    if sync_counts is not None:
+                        print('Inspector synchronous scan counts: ' + compact(sync_counts), flush=True)
+                        self.check_production_counts(sync_counts)
+                        continue
             time.sleep(max(0, min(10, deadline - time.monotonic())))
         raise DeployError(f'Image scan timed out after {int(time.monotonic() - started)}s: '
                           f'repository={repository} digest={digest} last_status={last_status}; '

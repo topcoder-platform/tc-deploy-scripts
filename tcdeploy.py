@@ -56,7 +56,7 @@ def read_manifest(path):
     required = {'schemaVersion', 'environment', 'accountId', 'region', 'deployRoleArn',
                 'taskRoleArn', 'executionRoleArn', 'cluster', 'service', 'taskFamily',
                 'circleciOrgId', 'circleciProjectId', 'repository', 'branch', 'images'}
-    require(isinstance(m, dict) and set(m) == required, 'Manifest fields must match the v2 schema')
+    require(isinstance(m, dict) and set(m) - {'imageUsers'} == required, 'Manifest fields must match the v2 schema')
     require(m['schemaVersion'] == 2 and m['environment'] in ('dev', 'prod'), 'Unsupported manifest version/environment')
     for key in required - {'schemaVersion', 'images', 'taskRoleArn'}:
         require(isinstance(m[key], str) and m[key], 'Manifest requires nonempty string fields')
@@ -80,6 +80,11 @@ def read_manifest(path):
         require(re.fullmatch(r'[A-Za-z0-9_-]{1,255}', container), 'Invalid container name')
         require(isinstance(repository, str) and re.fullmatch(r'[a-z0-9]+(?:[._/-][a-z0-9]+)*', repository), 'Invalid ECR repository name')
     require(len(set(m['images'].values())) == len(m['images']), 'Each image needs a separate repository')
+    if 'imageUsers' in m:
+        users = m['imageUsers']
+        require(isinstance(users, dict) and set(users) == set(m['images'])
+                and all(non_root(user) for user in users.values()),
+                'Configure the non-root image user for each published container')
     return m
 
 
@@ -306,6 +311,22 @@ def task_request(m, task, tags, images, health_checks=None):
     require(all(n == 1 for n in counts.values()), 'Each configured container must exist exactly once')
     # Existing configuration is preserved. Explicitly reviewed checks may be
     # added where absent, with the new image, never by restarting the old image.
+    if 'imageUsers' in m:
+        result.setdefault('runtimePlatform', {}).setdefault('operatingSystemFamily', 'LINUX')
+        result['runtimePlatform'].setdefault('cpuArchitecture', 'X86_64')
+        for container in result['containerDefinitions']:
+            if container['name'] in images:
+                container.setdefault('user', m['imageUsers'][container['name']])
+        # The ALB proxy shares the service execution role and log destination.
+        # awslogs includes the container name in the stream path.
+        for container in result['containerDefinitions']:
+            if container['name'] == 'elb-backend-tls' and not container.get('logConfiguration'):
+                sources = [c['logConfiguration'] for c in result['containerDefinitions']
+                           if c['name'] in images and c.get('logConfiguration', {}).get('logDriver') == 'awslogs']
+                require(sources, 'TLS sidecar requires an application awslogs destination')
+                options = sources[0]['options']
+                container['logConfiguration'] = {'logDriver': 'awslogs', 'options': {
+                    key: options[key] for key in ('awslogs-group', 'awslogs-region', 'awslogs-stream-prefix')}}
     return result
 
 
@@ -663,6 +684,9 @@ class Publisher:
 
     def publish(self, name, local, tag, deadline=None):
         info = self.inspect(local)
+        if 'imageUsers' in self.m:
+            require(info['Config']['User'] == self.m['imageUsers'][name],
+                    'Built image user differs from the reviewed ECS manifest')
         require(info.get('Config', {}).get('Labels', {}).get('org.opencontainers.image.revision') == tag[:40], 'Image source revision does not match this release')
         repository = self.m['images'][name]
         response = self.aws.call('ecr', 'describe-repositories', repositoryNames=[repository])

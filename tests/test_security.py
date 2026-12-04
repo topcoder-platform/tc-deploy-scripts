@@ -49,6 +49,26 @@ def task(m):
             'mountPoints': [{'sourceVolume': 'scratch', 'containerPath': '/tmp'}]}]}
 
 
+class RuntimeIdentityTests(unittest.TestCase):
+    def test_opt_in_renders_users_platform_and_proxy_logging(self):
+        m = manifest()
+        name, = m['images']
+        m['imageUsers'] = {name: '10001:10001'}
+        original = task(m)
+        del original['runtimePlatform']
+        logs = {'logDriver': 'awslogs', 'options': {
+            'awslogs-group': '/ecs/example', 'awslogs-region': m['region'], 'awslogs-stream-prefix': 'ecs'}}
+        original['containerDefinitions'][0]['logConfiguration'] = logs
+        original['containerDefinitions'].append({'name': 'elb-backend-tls', 'user': '65532:65532'})
+        rendered = d.task_request(m, original, [], {name: 'app@' + DIGEST})
+        app, proxy = rendered['containerDefinitions']
+        self.assertEqual(app['user'], '10001:10001')
+        self.assertEqual(proxy['user'], '65532:65532')
+        self.assertEqual(proxy['logConfiguration'], logs)
+        self.assertEqual(rendered['runtimePlatform']['operatingSystemFamily'], 'LINUX')
+        self.assertNotIn('user', original['containerDefinitions'][0])
+
+
 def service(m, definition=None):
     definition = definition or task(m)['taskDefinitionArn']
     return {'serviceArn': d.arn(m, 'ecs', f"service/{m['cluster']}/{m['service']}"), 'status': 'ACTIVE',

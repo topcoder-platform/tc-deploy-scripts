@@ -56,7 +56,7 @@ def read_manifest(path):
     required = {'schemaVersion', 'environment', 'accountId', 'region', 'deployRoleArn',
                 'taskRoleArn', 'executionRoleArn', 'cluster', 'service', 'taskFamily',
                 'circleciOrgId', 'circleciProjectId', 'repository', 'branch', 'images'}
-    require(isinstance(m, dict) and set(m) - {'imageUsers'} == required, 'Manifest fields must match the v2 schema')
+    require(isinstance(m, dict) and set(m) - {'imageUsers', 'devJwtParameters'} == required, 'Manifest fields must match the v2 schema')
     require(m['schemaVersion'] == 2 and m['environment'] in ('dev', 'prod'), 'Unsupported manifest version/environment')
     for key in required - {'schemaVersion', 'images', 'taskRoleArn'}:
         require(isinstance(m[key], str) and m[key], 'Manifest requires nonempty string fields')
@@ -85,6 +85,22 @@ def read_manifest(path):
         require(isinstance(users, dict) and set(users) == set(m['images'])
                 and all(non_root(user) for user in users.values()),
                 'Configure the non-root image user for each published container')
+    if 'devJwtParameters' in m:
+        require(m['environment'] == 'dev' and m['accountId'] == '811668436784' and m['region'] == 'us-east-1',
+                'JWT parameter rollout is scoped to Topcoder dev')
+        require(isinstance(m['devJwtParameters'], dict) and m['devJwtParameters'], 'Expected a JWT parameter map')
+        for container, paths in m['devJwtParameters'].items():
+            require(container in m['images'] and isinstance(paths, list) and paths,
+                    'JWT parameter bindings require a configured application container')
+            allowed = {'/config/common/global-appvar/JWT_ISSUER_POLICIES',
+                       f"/config/{m['service']}/appvar/JWT_ISSUER_POLICIES"}
+            if m['service'] == 'identity-api-v6':
+                allowed.update('/config/identity-api-v6/appvar/' + name for name in
+                               ('ACCESS_TOKEN_KMS_KEY_ARN', 'ACCESS_TOKEN_AUDIENCE',
+                                'ACCESS_TOKEN_TTL_SECONDS', 'ACCESS_TOKEN_SIGNING_ALGORITHM'))
+            require(all(isinstance(path, str) and path in allowed for path in paths)
+                    and len({path.rsplit('/', 1)[1] for path in paths}) == len(paths),
+                    'Invalid or duplicate JWT parameter binding')
     return m
 
 
@@ -280,7 +296,15 @@ def validate_health_checks(m, checks):
 def task_request(m, task, tags, images, health_checks=None):
     require(set(task) <= TASK_FIELDS | TASK_METADATA, 'Unrecognized task fields; update the deployer before changing this definition')
     require(task.get('family') == m['taskFamily'] and task.get('status') == 'ACTIVE', 'Unexpected/inactive task family')
-    require(task.get('taskRoleArn') == m['taskRoleArn'] and task.get('executionRoleArn') == m['executionRoleArn'], 'Task/execution role differs from reviewed manifest')
+    # Identity may adopt its isolated signing role only from a task without a role.
+    adopt_signer = (m.get('devJwtParameters') and m['environment'] == 'dev'
+                    and m['accountId'] == '811668436784' and m['region'] == 'us-east-1'
+                    and m['service'] == m['taskFamily'] == 'identity-api-v6'
+                    and m['repository'] == 'github.com/topcoder-platform/identity-api-v6'
+                    and task.get('taskRoleArn') is None
+                    and m['taskRoleArn'] == 'arn:aws:iam::811668436784:role/identity-api-v6-dev-signing-task')
+    require((task.get('taskRoleArn') == m['taskRoleArn'] or adopt_signer)
+            and task.get('executionRoleArn') == m['executionRoleArn'], 'Task/execution role differs from reviewed manifest')
     require(task.get('networkMode') == 'awsvpc' and 'FARGATE' in task.get('requiresCompatibilities', []), 'Expected a Fargate task')
     platform = task.get('runtimePlatform', {})
     require(platform.get('cpuArchitecture', 'X86_64') == 'X86_64' and platform.get('operatingSystemFamily', 'LINUX') == 'LINUX', 'This release supports Linux/amd64 tasks only')
@@ -288,6 +312,8 @@ def task_request(m, task, tags, images, health_checks=None):
     if health_checks is not None:
         validate_health_checks(m, health_checks)
     result = {k: deepcopy(v) for k, v in task.items() if k in TASK_FIELDS}
+    if adopt_signer:
+        result['taskRoleArn'] = m['taskRoleArn']
     require(isinstance(tags, list), 'Task tags must be a list')
     # ECS rejects an explicitly empty tag list on registration. Omission keeps
     # an untagged definition untagged; preserve every tag when any are present.
@@ -308,6 +334,14 @@ def task_request(m, task, tags, images, health_checks=None):
                 container['healthCheck'] = deepcopy(proposed)
             require(container.get('healthCheck'), 'Updated containers require a task health check')
             container['image'] = images[container['name']]
+            paths = m.get('devJwtParameters', {}).get(container['name'], [])
+            if paths:
+                names = {path.rsplit('/', 1)[1] for path in paths}
+                require(not any(item['name'] in names for item in container.get('environment', [])),
+                        'JWT parameter conflicts with a plaintext environment setting')
+                container['secrets'] = [item for item in container.get('secrets', []) if item['name'] not in names]
+                container['secrets'].extend({'name': path.rsplit('/', 1)[1], 'valueFrom': arn(m, 'ssm', 'parameter' + path)}
+                                            for path in paths)
     require(all(n == 1 for n in counts.values()), 'Each configured container must exist exactly once')
     # Existing configuration is preserved. Explicitly reviewed checks may be
     # added where absent, with the new image, never by restarting the old image.

@@ -97,7 +97,7 @@ def read_manifest(path):
             if m['service'] == 'identity-api-v6':
                 allowed.update('/config/identity-api-v6/appvar/' + name for name in
                                ('ACCESS_TOKEN_KMS_KEY_ARN', 'ACCESS_TOKEN_AUDIENCE',
-                                'ACCESS_TOKEN_TTL_SECONDS', 'ACCESS_TOKEN_SIGNING_ALGORITHM'))
+                                'ACCESS_TOKEN_TTL_SECONDS', 'ACCESS_TOKEN_SIGNING_ALGORITHM', 'ACCESS_TOKEN_ISSUER'))
             require(all(isinstance(path, str) and path in allowed for path in paths)
                     and len({path.rsplit('/', 1)[1] for path in paths}) == len(paths),
                     'Invalid or duplicate JWT parameter binding')
